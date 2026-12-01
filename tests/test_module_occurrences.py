@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -117,6 +118,55 @@ class ModuleOccurrenceTests(unittest.TestCase):
         self.assertEqual(len(scan["scores"]), 2)
         self.assertFalse(hits[0]["window_wraps"])
         self.assertNotEqual(set(hits[0]["target_orfs"]), {0, 2})
+
+    def test_module_search_builds_occurrences_only_for_ranked_results(self):
+        vectors = {
+            "lower-score": ["x", "x"],
+            "first-tie": ["a", "b", "x", "b", "a"],
+            "second-tie": ["a", "b"],
+            "excluded-tie": ["b", "a"],
+            "missing-vector": [],
+        }
+        data = Mock()
+        data.get_search_index.return_value = {"ids": list(vectors)}
+        query = PLAST(data)
+        query.vector = ["a", "b"]
+        query.embedding = self.query_embedding
+        token_rows = {"a": self.a, "b": self.b, "x": self.x}
+
+        def encode(tokens, transform):
+            return np.vstack([token_rows[t] for t in tokens]), np.ones(len(tokens)), 0
+
+        progress = Mock()
+        hits = Mock(wraps=query._module_window_hits)
+        format_results = Mock(side_effect=lambda _, extra: extra)
+        with patch.multiple(
+            query,
+            _feature_vector_for_accession=vectors.get,
+            _encoded_token_matrix=encode,
+            _module_window_hits=hits,
+            _metadata_results_from_scores=format_results,
+        ):
+            results = query.module_search(
+                maxret=2,
+                circular=False,
+                occurrence_score_delta=0.0,
+                progress_callback=progress,
+            )
+
+        self.assertEqual(list(results), ["first-tie", "second-tie"])
+        self.assertEqual(list(format_results.call_args.args[0]), list(results))
+        self.assertEqual(hits.call_count, 2)
+        first_hits = results["first-tie"]["module_hits"]
+        self.assertEqual([hit["orientation"] for hit in first_hits], [1, -1])
+        self.assertEqual(
+            first_hits[1]["pairs"],
+            [
+                {"query_orf": 0, "target_orf": 4, "similarity": 1.0},
+                {"query_orf": 1, "target_orf": 3, "similarity": 1.0},
+            ],
+        )
+        self.assertEqual(progress.call_args.args, (5, 5))
 
 
 if __name__ == "__main__":

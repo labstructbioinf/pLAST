@@ -1517,19 +1517,10 @@ class PLAST:
             progress_callback(0, candidate_total)
         progress_step = max(1, candidate_total // 100) if candidate_total else 1
 
-        scored = []
-        extra_by_id = {}
-        skipped_no_vector = 0
-        for processed, plasmid_id in enumerate(candidate_ids, start=1):
+        def scan_target(plasmid_id):
             target_vector = self._feature_vector_for_accession(plasmid_id)
             if not target_vector:
-                skipped_no_vector += 1
-                if (
-                    progress_callback is not None
-                    and (processed % progress_step == 0 or processed == candidate_total)
-                ):
-                    progress_callback(processed, candidate_total)
-                continue
+                return None
 
             target_vecs_w, target_weights, n_fallback = self._encoded_token_matrix(
                 target_vector,
@@ -1549,13 +1540,31 @@ class PLAST:
                 circular=candidate_circular,
             )
             if scan is None:
+                return None
+            return scan, target_vector, target_vecs_w, n_fallback
+
+        # Rank candidates by their best window before building occurrence details.
+        # Re-scan only the selected plasmids to keep those details bounded by maxret.
+        scored = []
+        skipped_no_vector = 0
+        for processed, plasmid_id in enumerate(candidate_ids, start=1):
+            target = scan_target(plasmid_id)
+            if target is None:
                 skipped_no_vector += 1
-                if (
-                    progress_callback is not None
-                    and (processed % progress_step == 0 or processed == candidate_total)
-                ):
-                    progress_callback(processed, candidate_total)
-                continue
+            else:
+                scored.append((plasmid_id, float(np.max(target[0]["scores"]))))
+            if (
+                progress_callback is not None
+                and (processed % progress_step == 0 or processed == candidate_total)
+            ):
+                progress_callback(processed, candidate_total)
+
+        limit = min(max(1, int(maxret)), len(scored)) if scored else 0
+        selected = sorted(scored, key=lambda item: item[1], reverse=True)[:limit]
+        reduced = {plasmid_id: score for plasmid_id, score in selected}
+        selected_extra = {}
+        for plasmid_id in reduced:
+            scan, target_vector, target_vecs_w, n_fallback = scan_target(plasmid_id)
 
             module_hits = self._module_window_hits(
                 scan,
@@ -1566,14 +1575,8 @@ class PLAST:
                 score_delta=occurrence_score_delta,
                 max_occurrences=max_occurrences,
             )
-            if not module_hits:
-                skipped_no_vector += 1
-                continue
-
-            score = float(np.max(scan["scores"]))
-            scored.append((plasmid_id, score))
             best = module_hits[0]
-            extra_by_id[plasmid_id] = {
+            selected_extra[plasmid_id] = {
                 "window_start": best["window_start"],
                 "window_end": best["window_end"],
                 "window_size": best["window_size"],
@@ -1582,16 +1585,6 @@ class PLAST:
                 "module_fallback_vectors": int(n_fallback),
                 "module_hits": module_hits,
             }
-            if (
-                progress_callback is not None
-                and (processed % progress_step == 0 or processed == candidate_total)
-            ):
-                progress_callback(processed, candidate_total)
-
-        limit = min(max(1, int(maxret)), len(scored)) if scored else 0
-        selected = sorted(scored, key=lambda item: item[1], reverse=True)[:limit]
-        reduced = {plasmid_id: score for plasmid_id, score in selected}
-        selected_extra = {plasmid_id: extra_by_id[plasmid_id] for plasmid_id in reduced}
         results = self._metadata_results_from_scores(reduced, selected_extra)
         self.results = results
         elapsed = time.perf_counter() - start_t
